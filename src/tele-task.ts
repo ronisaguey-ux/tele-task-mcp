@@ -318,3 +318,320 @@ function handleTool(name: string, args: Record<string, unknown>) {
       if (!task) return reply({ ok: true, task: null });
       const p = progress(task);
       const due = loadDue(sid);
+      return reply({
+        ok: true,
+        title: task.title,
+        status: task.status,
+        done: p.done,
+        total: p.total,
+        percent: p.percent,
+        elapsed_minutes: p.elapsed,
+        estimate_minutes: task.estimate_minutes,
+        eta_minutes: Math.max(0, task.estimate_minutes - p.elapsed),
+        drift_minutes: p.drift,
+        ack_every_minutes: task.ack_every_minutes,
+        next_ack_in_minutes: Math.max(0, Math.round((nextAckDue(task) - Date.now() / 1000) / 60)),
+        ack_owed: Boolean(due),
+        ack_line: due ? ackLine(task, due.reason) : null,
+        next_item: p.next ? { id: p.next.id, title: p.next.title } : null,
+        checklist_path: taskPath(sid),
+        file_convention: task.file_convention,
+        items: task.items.map((i) => ({ id: i.id, title: i.title, completed: i.completed })),
+      });
+    }
+
+    case "tele_task_ack": {
+      const task = loadTask(sid);
+      if (!task) return failure("no active task");
+      const due = loadDue(sid);
+      task.last_ack_ts = Date.now() / 1000;
+      task.acks.push({
+        ts: task.last_ack_ts,
+        reason: due?.reason || "manual",
+        item: due?.item,
+        text: args.message ? String(args.message) : undefined,
+      });
+      task.acked_items = task.items.filter((i) => i.completed).map((i) => i.id);
+      task.nudges = 0;
+      task.last_nudge_ts = undefined;
+      saveTask(sid, task);
+      writeDue(sid, null);
+      log(sid, `acked: ${due?.reason || "manual"}`);
+      return reply({ ok: true, next_ack_in_minutes: task.ack_every_minutes, acks: task.acks.length, lock: "cleared" });
+    }
+
+    case "tele_task_finish": {
+      const task = loadTask(sid);
+      if (!task) return failure("no active task");
+      task.status = "done";
+      task.finished_ts = Date.now() / 1000;
+      task.summary = String(args.summary || "");
+      saveTask(sid, task);
+      writeDue(sid, null);
+      const archive = archiveTask(task);
+      log(sid, `finished: ${task.summary.slice(0, 120)} archive=${archive}`);
+      const p = progress(task);
+      return reply({
+        ok: true,
+        done: p.done,
+        total: p.total,
+        elapsed_minutes: p.elapsed,
+        estimate_minutes: task.estimate_minutes,
+        drift_minutes: p.drift,
+        archive,
+        ack_now:
+          `final ack: "${task.title}" finished, ${p.done}/${p.total} items, ` +
+          `${p.elapsed}m vs ${task.estimate_minutes}m estimate`,
+      });
+    }
+
+    case "tele_task_list": {
+      const allowed = (process.env.TELE_TASK_AGENTS || "frank,gideon,felicity").split(",").map((x) => x.trim());
+      const tasks: Array<Record<string, unknown>> = [];
+      if (existsSync(SESSIONS_ROOT)) {
+        for (const entry of readdirSync(SESSIONS_ROOT, { withFileTypes: true })) {
+          if (!entry.isDirectory() || entry.name.indexOf("ses") !== 0) continue;
+          const other = loadTask(entry.name);
+          if (!other || other.status !== "active") continue;
+          const p = progress(other);
+          tasks.push({
+            session: entry.name,
+            title: other.title,
+            progress: `${p.done}/${p.total}`,
+            ack_owed: Boolean(loadDue(entry.name)),
+          });
+        }
+      }
+      return reply({ ok: true, protocol_agents: allowed, tasks });
+    }
+
+    default:
+      return failure(`unknown tool: ${name}`);
+  }
+}
+
+/** Timestamp + 20-digit id + slug, the owner's rule for every file an agent writes. */
+function stampedName(task: Task, ext: string): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp =
+    `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}T` +
+    `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  let id = "";
+  for (let i = 0; i < 20; i++) id += String(Math.floor(Math.random() * 10));
+  const slug =
+    task.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50) || "task";
+  return `${stamp}-${id}-${slug}.${ext}`;
+}
+
+function archiveTask(task: Task): string {
+  const lines: string[] = [];
+  lines.push(`# ${task.title}`);
+  lines.push("");
+  lines.push(
+    `session: ${task.session}  started: ${new Date(task.created_ts * 1000).toISOString()}` +
+      `  estimate: ${task.estimate_minutes}m  ack_every: ${task.ack_every_minutes}m`,
+  );
+  lines.push("");
+  lines.push("## PRD");
+  lines.push("");
+  lines.push(task.prd || "(none given)");
+  lines.push("");
+  lines.push("## Items");
+  lines.push("");
+  for (const item of task.items) {
+    const took =
+      item.completed_ts && item.started_ts ? ` (${Math.round((item.completed_ts - item.started_ts) / 60)}m)` : "";
+    lines.push(`- [${item.completed ? "x" : " "}] ${item.id} ${item.title}${took}${item.note ? ` - ${item.note}` : ""}`);
+  }
+  lines.push("");
+  lines.push("## Acks");
+  lines.push("");
+  for (const ack of task.acks) {
+    lines.push(`- ${new Date(ack.ts * 1000).toISOString()} ${ack.reason}${ack.text ? `: ${ack.text}` : ""}`);
+  }
+  lines.push("");
+  lines.push("## Summary");
+  lines.push("");
+  lines.push(task.summary || "(none)");
+  lines.push("");
+  const file = join(taskDir(task.session), stampedName(task, "md"));
+  writeFileSync(file, lines.join("\n"));
+  return file;
+}
+
+/** One scheduler pass: an unacked completion outranks an interval, and a nudge repeats. */
+function tick(): number {
+  if (!existsSync(SESSIONS_ROOT)) return 0;
+  let fired = 0;
+  for (const entry of readdirSync(SESSIONS_ROOT, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.indexOf("ses") !== 0) continue;
+    const sid = entry.name;
+    const task = loadTask(sid);
+    if (!task || task.status !== "active") continue;
+    const now = Date.now() / 1000;
+    const due = loadDue(sid);
+
+    if (due) {
+      const last = task.last_nudge_ts || due.since;
+      const gap = Math.max(180, task.ack_every_minutes * 60);
+      if (now - last < gap) continue;
+      const sent = sendWake(sid, wakeText(task, due));
+      task.nudges += 1;
+      task.last_nudge_ts = now;
+      saveTask(sid, task);
+      log(sid, `nudge #${task.nudges} ${sent.ok ? "sent" : sent.detail}`);
+      if (sent.ok) fired += 1;
+      continue;
+    }
+
+    // A checklist item the agent ticked off in the file itself always owes an ack.
+    const fresh = task.items.find((i) => i.completed && task.acked_items.indexOf(i.id) < 0);
+    if (fresh) {
+      const index = task.items.findIndex((i) => i.id === fresh.id) + 1;
+      const armed = armAck(sid, task, `item ${index}/${task.items.length} done`, fresh);
+      log(sid, `completion ack armed: ${armed.sent}`);
+      if (armed.sent === "wake sent") fired += 1;
+      continue;
+    }
+
+    if (now < nextAckDue(task)) continue;
+    const p = progress(task);
+    const armed = armAck(sid, task, `${p.elapsed} min progress check`);
+    log(sid, `interval ack armed: ${armed.sent}`);
+    if (armed.sent === "wake sent") fired += 1;
+  }
+  return fired;
+}
+
+const TOOLS = [
+  {
+    name: "tele_task_start",
+    description:
+      "Open a long task: title, PRD, estimate, checklist items, and the ack interval YOU choose. " +
+      "Items start completed:false; finish one by writing completed:true. Returns the file naming convention.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        prd: { type: "string" },
+        estimate_minutes: { type: "number" },
+        ack_every_minutes: { type: "number" },
+        items: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              estimate_minutes: { type: "number" },
+              completed: { type: "boolean" },
+            },
+            required: ["title"],
+          },
+        },
+      },
+      required: ["title", "items"],
+    },
+  },
+  {
+    name: "tele_task_item",
+    description: "Set an item's completed flag. A completion owes the owner an ack and locks your tools until tele_task_ack.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        completed: { type: "boolean" },
+        status: { type: "string" },
+        note: { type: "string" },
+      },
+      required: ["id"],
+    },
+  },
+  {
+    name: "tele_task_status",
+    description: "Progress, elapsed, ETA, drift, next item, whether an ack is owed, and the checklist path.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "tele_task_ack",
+    description: "Record that the owner was acked; clears the tele-task lock until the next completion or interval.",
+    inputSchema: { type: "object", properties: { message: { type: "string" } } },
+  },
+  {
+    name: "tele_task_finish",
+    description: "Close the task, archive the checklist and timings under the timestamp+id convention, return the final summary line.",
+    inputSchema: { type: "object", properties: { summary: { type: "string" } } },
+  },
+  {
+    name: "tele_task_list",
+    description: "Every active task on this machine with progress and whether it owes an ack.",
+    inputSchema: { type: "object", properties: {} },
+  },
+];
+
+type RpcMessage = { id?: number | string; method?: string; params?: Record<string, unknown> };
+
+function serve(): void {
+  let buffer = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk: string) => {
+    buffer += chunk;
+    let newline = buffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      newline = buffer.indexOf("\n");
+      if (!line) continue;
+      let message: RpcMessage;
+      try {
+        message = JSON.parse(line) as RpcMessage;
+      } catch {
+        continue;
+      }
+      const id = message.id;
+      const method = message.method || "";
+      const respond = (result: unknown) => {
+        if (id === undefined) return;
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+      };
+      if (method === "initialize") {
+        respond({
+          protocolVersion: "2024-11-05",
+          capabilities: { tools: {} },
+          serverInfo: { name: "tele-task", version: "2.0.0" },
+        });
+      } else if (method === "tools/list") {
+        respond({ tools: TOOLS });
+      } else if (method === "tools/call") {
+        const params = (message.params || {}) as { name?: string; arguments?: Record<string, unknown> };
+        try {
+          respond(handleTool(String(params.name || ""), params.arguments || {}));
+        } catch (error) {
+          respond({ content: [{ type: "text", text: `error: ${(error as Error).message}` }], isError: true });
+        }
+      } else if (method === "ping") {
+        respond({});
+      } else if (method.indexOf("notifications/") === 0) {
+        continue;
+      } else if (id !== undefined) {
+        process.stdout.write(
+          JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } }) + "\n",
+        );
+      }
+    }
+  });
+}
+
+const mode = process.argv[2] || "serve";
+if (mode === "serve") {
+  serve();
+} else if (mode === "tick") {
+  const fired = tick();
+  if (process.argv.indexOf("--verbose") >= 0) process.stdout.write(`tele-task: ${fired} wake(s) sent\n`);
+} else if (mode === "status") {
+  process.stdout.write(JSON.stringify(handleTool("tele_task_status", {}), null, 2) + "\n");
+} else {
+  process.stderr.write("usage: tele-task serve|tick|status\n");
+  process.exit(2);
+}
