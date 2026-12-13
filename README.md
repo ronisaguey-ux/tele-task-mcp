@@ -36,6 +36,17 @@ owed, the agent's tools are locked the same way the owner-message tele lock lock
 `tele_task_ack` empties the file. Nothing else does — sending the ack *and* recording it are two
 separate obligations, which is what makes the completion ack real instead of a promise.
 
+The lock is **un-forgeable**, which is the only reason it is worth having. Two shortcuts are shut:
+
+- **Ticking an item straight in `checklist.json`** still arms the ack, on the very next tool call.
+  The gate compares the file against the ack ledger instead of trusting the door an agent used.
+- **Writing the lock itself** is refused: a write, edit or shell command that targets
+  `ack-due.json` (truncating it, redirecting into it, `rm`/`mv`/sed/jq against it) is rejected,
+  and so is raising `acked_items`/`acks` in `checklist.json` by hand. Only `tele_task_ack`
+  maintains the ledger, so an ack cannot be manufactured by editing a file.
+
+`TELE-TASK_GUARD` is the refusal for those, and it names the call to use instead.
+
 Refusal text (different from the owner-message `TELE_LOCK`, same teeth):
 
 ```
@@ -69,6 +80,15 @@ e.g. 20261213T154012-48192037462519304826-tele-task-wire-gate.md
 `tele_task_start` returns the convention, and archives already follow it. Agents apply it to
 everything else they write.
 
+## Dead sessions and stalled tasks
+
+A session can crash or be replaced by a new `<sid>` mid-task, and its checklist then belongs to
+nobody. `tele_task_list` resolves every agent's pinned session (`state/session_id`,
+`state/attach_session`, plus the primary pin) and flags a task whose session no longer exists as
+`orphaned: true`, with `idle_minutes` since its last activity and `stalled: true` once it passes
+`TELE_TASK_STALE_MINUTES` (default 90). Stalled tasks sort first and the reply carries a hint: resume
+the work in the live session, `tele_task_finish` it, or start a fresh task there.
+
 ## Attached to wake-condom
 
 The checklist alone cannot demand an ack. Delivery is wake-condom's job:
@@ -92,7 +112,7 @@ the tool says so in its reply and in the log — it never pretends the ack was d
 | `tele_task_edit` | change the PRD / estimate / cadence / checklist; `reason` required, logged to `edits.json` |
 | `tele_task_ack` | record the ack; clears the lock |
 | `tele_task_finish` | close, archive, return the final ack line |
-| `tele_task_list` | every active task on the machine with progress and ack state |
+| `tele_task_list` | every active task on the machine: progress, ack state, `idle_minutes`, and `orphaned`/`stalled` when the owning session is gone |
 
 ## Requirements — run it behind tcc and wake-condom
 

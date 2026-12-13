@@ -176,6 +176,55 @@ function logEdit(sid: string, edit: Omit<Edit, "ts" | "at">): Edit {
   return full;
 }
 
+/**
+ * Owner (2026-12-13): a session can die and come back with a new id, and then nobody is looking at
+ * its old task. tele_task_list says which tasks belong to a session that no longer exists, and how
+ * long they have been silent, so a stalled task is a fact instead of a guess.
+ */
+function liveSessionIds(): Set<string> {
+  const out = new Set<string>();
+  const roots = (process.env.TELE_TASK_WORKSPACES || `${homedir()}/Roni_workspace`).split(",");
+  const pins = ["state/session_id", "state/attach_session"];
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = readdirSync(root.trim(), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      for (const rel of pins) {
+        try {
+          const sid = readFileSync(`${root.trim()}/${entry.name}/${rel}`, "utf8").trim().split("\n")[0].trim();
+          if (/^ses/.test(sid)) {
+            out.add(sid);
+            break;
+          }
+        } catch {
+          // not every directory is an agent
+        }
+      }
+    }
+  }
+  try {
+    const primary = readFileSync(join(homedir(), ".local/state/opencode/openbot_session"), "utf8").trim();
+    if (/^ses/.test(primary)) out.add(primary);
+  } catch {
+    // no primary pin
+  }
+  return out;
+}
+
+function lastActivity(task: Task): number {
+  const stamps = [task.created_ts, task.last_ack_ts, ...task.acks.map((a) => a.ts)];
+  for (const item of task.items) {
+    if (item.completed_ts) stamps.push(item.completed_ts);
+    if (item.started_ts) stamps.push(item.started_ts);
+  }
+  return Math.max(...stamps.filter((n) => typeof n === "number" && n > 0));
+}
+
 function nextAckDue(task: Task): number {
   return (task.last_ack_ts || task.created_ts) + task.ack_every_minutes * 60;
 }
@@ -529,22 +578,44 @@ function handleTool(name: string, args: Record<string, unknown>) {
 
     case "tele_task_list": {
       const allowed = (process.env.TELE_TASK_AGENTS || "frank,gideon,felicity").split(",").map((x) => x.trim());
+      const live = liveSessionIds();
       const tasks: Array<Record<string, unknown>> = [];
+      const stalledMinutes = Number(process.env.TELE_TASK_STALE_MINUTES || 90);
       if (existsSync(SESSIONS_ROOT)) {
         for (const entry of readdirSync(SESSIONS_ROOT, { withFileTypes: true })) {
           if (!entry.isDirectory() || entry.name.indexOf("ses") !== 0) continue;
           const other = loadTask(entry.name);
           if (!other || other.status !== "active") continue;
           const p = progress(other);
+          const idle = Math.max(0, Math.round((Date.now() / 1000 - lastActivity(other)) / 60));
           tasks.push({
             session: entry.name,
             title: other.title,
             progress: `${p.done}/${p.total}`,
             ack_owed: Boolean(loadDue(entry.name)),
+            idle_minutes: idle,
+            last_activity: new Date(lastActivity(other) * 1000).toISOString(),
+            session_alive: live.has(entry.name),
+            orphaned: !live.has(entry.name),
+            stalled: !live.has(entry.name) || idle >= stalledMinutes,
+            next_item: p.next ? p.next.id : null,
+            checklist_path: taskPath(entry.name),
           });
         }
       }
-      return reply({ ok: true, protocol_agents: allowed, tasks });
+      tasks.sort((a, b) => Number(b.stalled) - Number(a.stalled) || Number(b.idle_minutes) - Number(a.idle_minutes));
+      const stalled = tasks.filter((t) => t.stalled);
+      return reply({
+        ok: true,
+        protocol_agents: allowed,
+        stale_after_minutes: stalledMinutes,
+        active: tasks.length,
+        stalled: stalled.length,
+        tasks,
+        hint: stalled.length
+          ? "a stalled task belongs to a dead or silent session: resume it, close it with tele_task_finish, or start a fresh task in the new session"
+          : null,
+      });
     }
 
     default:
