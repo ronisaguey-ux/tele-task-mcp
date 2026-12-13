@@ -26,7 +26,8 @@ owed, the agent's tools are locked the same way the owner-message tele lock lock
 
 ## The lock
 
-`~/.config/opencode/plugins/tele-task-gate.ts` runs on `execute.before` for every session. If
+[`plugins/tele-task-gate.ts`](plugins/tele-task-gate.ts) — installed as
+`~/.config/opencode/plugins/tele-task-gate.ts` — runs on `execute.before` for every session. If
 `<session>/tele-task/ack-due.json` is non-empty, everything is refused except:
 
 - tele reads and sends (`tele_send`, `tele_report`, `tele-send-<agent>`),
@@ -147,7 +148,8 @@ npm install && npm run build          # dist/tele-task.js
 
 Registered in the tool-call compactor as `mcp.tele-task` (group `tele_task`); the agent's
 `opencode.json` still declares only the compactor. The gate plugin lives in
-`~/.config/opencode/plugins/tele-task-gate.ts` and applies to every session on the box.
+`~/.config/opencode/plugins/tele-task-gate.ts` (shipped here as `plugins/tele-task-gate.ts`) and
+applies to every session on the box.
 
 Scheduler:
 
