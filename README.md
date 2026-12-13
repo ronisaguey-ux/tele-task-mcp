@@ -94,6 +94,25 @@ the tool says so in its reply and in the log — it never pretends the ack was d
 | `tele_task_finish` | close, archive, return the final ack line |
 | `tele_task_list` | every active task on the machine with progress and ack state |
 
+## Requirements — run it behind tcc and wake-condom
+
+tele-task is **recommended to run with the tool-call compactor (tcc) and wake-condom**, and that is
+how it is deployed here. Neither is vendored into this repo; both are separate condoms:
+
+- **tool-call compactor** (`tool-call-compactor`, group `tele_task`). It is how the tools reach an
+  agent: the agent's `opencode.json` declares only the compactor, and the compactor spawns
+  `bin/tele-task.js serve` as the `tele-task` MCP server. Without tcc the tools simply do not exist
+  in the session - wire it with `mcp.tele-task` + `groups.tele_task` as shown under Install.
+- **wake-condom** (`~/.local/bin/wake-condom`). It delivers every ack demand and nudge
+  (`wake-condom send --message <text> --session <sid>`): it budget-checks the text (200 tokens /
+  800 chars), resolves the agent's pinned session, honours quiet hours and logs the delivery.
+  Without it the checklist still works but no ack can be demanded, and the tool says so instead of
+  pretending it was sent.
+
+Both are expected to be present on the machine:
+`/home/roni/Roni_workspace/infra/condoms/tool-call-compactor` and
+`/home/roni/Roni_workspace/infra/condoms/wake-condom`.
+
 ## Agents
 
 The protocol is used by **frank, gideon and felicity**. Locked or paused agents are not asked to
