@@ -1,0 +1,22 @@
+{
+  "name": "tele-task-mcp",
+  "version": "1.0.0",
+  "description": "Long-task protocol: PRD + estimate + checklist.json with a demanded owner ack on every item and on a fixed interval. Attaches to wake-condom for delivery.",
+  "type": "commonjs",
+  "bin": {
+    "tele-task": "bin/tele-task.js"
+  },
+  "main": "dist/tele-task.js",
+  "scripts": {
+    "build": "tsgo -p tsconfig.json",
+    "prepublishOnly": "npm run build"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.6.0"
+  }
+}
