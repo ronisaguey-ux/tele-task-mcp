@@ -17,7 +17,12 @@ owed, the agent's tools are locked the same way the owner-message tele lock lock
    item, the count and the two calls that clear it.
 5. **Interval acks.** The agent picks the interval when it starts the task (`ack_every_minutes`);
    nothing in this tool hardcodes a cadence. When the interval elapses, another ack is owed.
-6. **Finish.** `tele_task_finish` archives the checklist and timings and returns the final ack line.
+6. **Edit as it goes.** The plan is not frozen. `tele_task_edit` changes the PRD, the title, the
+   estimate, the ack interval, or the checklist itself (add / remove / retitle items) — **every edit
+   needs a reason** and lands in `edits.json` with before/after and a timestamp. An edit never
+   clears an ack that is already owed, so it can't be used to dodge one.
+7. **Finish.** `tele_task_finish` archives the checklist, the edits and the timings and returns the
+   final ack line.
 
 ## The lock
 
@@ -46,8 +51,9 @@ Session scoped, never machine scoped (every agent on this box shares one HOME an
 ```
 ~/.local/state/opencode/sessions/<sid>/tele-task/
   checklist.json     the task: PRD, estimate, ack_every_minutes, items[completed]
+  edits.json         every change to the plan: kind, target, before, after, reason, at
   ack-due.json       non-empty == an ack is owed; the gate reads exactly this
-  tele-task.log      every start, completion, ack, nudge, archive
+  tele-task.log      every start, completion, edit, ack, nudge, archive
   <stamp>-<id>-*.md  archived checklists
 ```
 
@@ -83,6 +89,7 @@ the tool says so in its reply and in the log — it never pretends the ack was d
 | `tele_task_start` | title, PRD, estimate, `ack_every_minutes`, checklist items (all `completed:false`) |
 | `tele_task_item` | set an item's `completed` flag; a completion arms the ack |
 | `tele_task_status` | progress, elapsed, ETA, drift, whether an ack is owed, checklist path |
+| `tele_task_edit` | change the PRD / estimate / cadence / checklist; `reason` required, logged to `edits.json` |
 | `tele_task_ack` | record the ack; clears the lock |
 | `tele_task_finish` | close, archive, return the final ack line |
 | `tele_task_list` | every active task on the machine with progress and ack state |

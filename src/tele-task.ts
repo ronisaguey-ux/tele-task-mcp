@@ -60,6 +60,17 @@ type Task = {
 
 type AckDue = { since: number; reason: string; item?: string; index?: number; total?: number };
 
+/** One justification for one change to the plan. The owner asked for these explicitly. */
+type Edit = {
+  ts: number;
+  at: string;
+  kind: "prd" | "title" | "estimate" | "cadence" | "add_item" | "remove_item" | "retitle_item";
+  target: string;
+  reason: string;
+  before?: string;
+  after?: string;
+};
+
 const SESSIONS_ROOT = process.env.TELE_SESSIONS_DIR || join(homedir(), ".local/state/opencode/sessions");
 const WAKE_CONDOM = process.env.WAKE_CONDOM_BIN || join(homedir(), ".local/bin/wake-condom");
 const QUIET_START = 150; // 02:30
@@ -139,6 +150,30 @@ function writeDue(sid: string, due: AckDue | null): void {
   const temp = `${file}.${process.pid}.tmp`;
   writeFileSync(temp, due ? JSON.stringify(due, null, 2) + "\n" : "");
   renameSync(temp, file);
+}
+
+const editsPath = (sid: string) => join(taskDir(sid), "edits.json");
+
+function loadEdits(sid: string): Edit[] {
+  try {
+    const raw = readFileSync(editsPath(sid), "utf8").trim();
+    if (!raw) return [];
+    return JSON.parse(raw) as Edit[];
+  } catch {
+    return [];
+  }
+}
+
+function logEdit(sid: string, edit: Omit<Edit, "ts" | "at">): Edit {
+  const full: Edit = { ts: Date.now() / 1000, at: new Date().toISOString(), ...edit };
+  const all = loadEdits(sid);
+  all.push(full);
+  const file = editsPath(sid);
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify(all, null, 2) + "\n");
+  renameSync(temp, file);
+  log(sid, `edit ${full.kind} ${full.target}: ${full.reason.slice(0, 120)}`);
+  return full;
 }
 
 function nextAckDue(task: Task): number {
@@ -335,8 +370,115 @@ function handleTool(name: string, args: Record<string, unknown>) {
         ack_line: due ? ackLine(task, due.reason) : null,
         next_item: p.next ? { id: p.next.id, title: p.next.title } : null,
         checklist_path: taskPath(sid),
+        edits_path: editsPath(sid),
+        edits: loadEdits(sid).length,
         file_convention: task.file_convention,
         items: task.items.map((i) => ({ id: i.id, title: i.title, completed: i.completed })),
+      });
+    }
+
+    case "tele_task_edit": {
+      const task = loadTask(sid);
+      if (!task) return failure("no active task; call tele_task_start first");
+      const reason = String(args.reason || "").trim();
+      if (!reason) return failure("reason is required: every edit is logged in edits.json with its justification");
+      const changes: Edit[] = [];
+
+      if (typeof args.prd === "string") {
+        const after = String(args.prd);
+        if (after !== task.prd) {
+          changes.push(logEdit(sid, { kind: "prd", target: "prd", reason, before: task.prd.slice(0, 400), after: after.slice(0, 400) }));
+          task.prd = after;
+        }
+      }
+      if (typeof args.title === "string" && args.title.trim() && args.title.trim() !== task.title) {
+        const after = args.title.trim();
+        changes.push(logEdit(sid, { kind: "title", target: "title", reason, before: task.title, after }));
+        task.title = after;
+      }
+      if (args.estimate_minutes !== undefined) {
+        const after = Number(args.estimate_minutes);
+        if (after > 0 && after !== task.estimate_minutes) {
+          changes.push(
+            logEdit(sid, {
+              kind: "estimate",
+              target: "estimate_minutes",
+              reason,
+              before: String(task.estimate_minutes),
+              after: String(after),
+            }),
+          );
+          task.estimate_minutes = after;
+        }
+      }
+      if (args.ack_every_minutes !== undefined) {
+        const after = Number(args.ack_every_minutes);
+        if (after > 0 && after !== task.ack_every_minutes) {
+          changes.push(
+            logEdit(sid, {
+              kind: "cadence",
+              target: "ack_every_minutes",
+              reason,
+              before: String(task.ack_every_minutes),
+              after: String(after),
+            }),
+          );
+          task.ack_every_minutes = after;
+        }
+      }
+
+      const addItems = Array.isArray(args.add_items) ? (args.add_items as Array<Record<string, unknown>>) : [];
+      for (const raw of addItems) {
+        const title = String(raw.title || "").trim();
+        if (!title) continue;
+        const id = String(raw.id || `i${task.items.length + 1}`).trim() || `i${task.items.length + 1}`;
+        if (task.items.some((i) => i.id === id)) {
+          changes.push(logEdit(sid, { kind: "add_item", target: id, reason, after: `skipped: id already exists (${title})` }));
+          continue;
+        }
+        const item: Item = { id, title, completed: completedFlag(raw, false) };
+        const est = Number(raw.estimate_minutes || 0);
+        if (est > 0) item.estimate_minutes = est;
+        if (item.completed) item.completed_ts = Date.now() / 1000;
+        task.items.push(item);
+        changes.push(logEdit(sid, { kind: "add_item", target: id, reason, after: title }));
+      }
+
+      const removeIds = Array.isArray(args.remove_items) ? (args.remove_items as unknown[]).map(String) : [];
+      for (const id of removeIds) {
+        const index = task.items.findIndex((i) => i.id === id || i.title === id);
+        if (index < 0) continue;
+        const [gone] = task.items.splice(index, 1);
+        task.acked_items = task.acked_items.filter((x) => x !== gone.id);
+        changes.push(
+          logEdit(sid, { kind: "remove_item", target: gone.id, reason, before: `${gone.title}${gone.completed ? " (completed)" : ""}` }),
+        );
+      }
+
+      const retitle = Array.isArray(args.update_items) ? (args.update_items as Array<Record<string, unknown>>) : [];
+      for (const raw of retitle) {
+        const id = String(raw.id || "");
+        const item = task.items.find((i) => i.id === id || i.title === id);
+        if (!item) continue;
+        if (typeof raw.title === "string" && raw.title.trim() && raw.title.trim() !== item.title) {
+          const after = raw.title.trim();
+          changes.push(logEdit(sid, { kind: "retitle_item", target: item.id, reason, before: item.title, after }));
+          item.title = after;
+        }
+        if (raw.estimate_minutes !== undefined) item.estimate_minutes = Number(raw.estimate_minutes) || undefined;
+      }
+
+      if (!changes.length) return failure("nothing changed: no argument differed from the current task");
+
+      saveTask(sid, task);
+      const p = progress(task);
+      return reply({
+        ok: true,
+        changed: changes.map((c) => ({ kind: c.kind, target: c.target })),
+        edits_logged: loadEdits(sid).length,
+        edits_path: editsPath(sid),
+        progress: `${p.done}/${p.total}`,
+        checklist_path: taskPath(sid),
       });
     }
 
@@ -445,6 +587,17 @@ function archiveTask(task: Task): string {
     lines.push(`- [${item.completed ? "x" : " "}] ${item.id} ${item.title}${took}${item.note ? ` - ${item.note}` : ""}`);
   }
   lines.push("");
+  const edits = loadEdits(task.session);
+  if (edits.length) {
+    lines.push("## Edits");
+    lines.push("");
+    for (const edit of edits) {
+      const before = edit.before ? ` from "${edit.before}"` : "";
+      const after = edit.after ? ` to "${edit.after}"` : "";
+      lines.push(`- ${edit.at} ${edit.kind} ${edit.target}${before}${after} - ${edit.reason}`);
+    }
+    lines.push("");
+  }
   lines.push("## Acks");
   lines.push("");
   for (const ack of task.acks) {
@@ -546,6 +699,40 @@ const TOOLS = [
         note: { type: "string" },
       },
       required: ["id"],
+    },
+  },
+  {
+    name: "tele_task_edit",
+    description:
+      "Change the PRD, the title, the estimate, the ack interval or the checklist itself as the work evolves. " +
+      "A reason is required and every change is appended to edits.json with before/after. Never leaves an ack owed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reason: { type: "string" },
+        prd: { type: "string" },
+        title: { type: "string" },
+        estimate_minutes: { type: "number" },
+        ack_every_minutes: { type: "number" },
+        add_items: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { id: { type: "string" }, title: { type: "string" }, estimate_minutes: { type: "number" } },
+            required: ["title"],
+          },
+        },
+        remove_items: { type: "array", items: { type: "string" } },
+        update_items: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { id: { type: "string" }, title: { type: "string" }, estimate_minutes: { type: "number" } },
+            required: ["id"],
+          },
+        },
+      },
+      required: ["reason"],
     },
   },
   {
